@@ -19,6 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         TAG:
+          - 9.2.2
           - 9.2.1
           - 9.2.0
           - 9.1.5
@@ -31,6 +32,9 @@ jobs:
           - 8.0.5
           - 1.7.8.11
         include:
+          - TAG: 9.2.2
+            node: 20
+            php: 8.5
           - TAG: 9.2.1
             node: 20
             php: 8.5
