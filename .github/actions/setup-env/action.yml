@@ -9,7 +9,7 @@ inputs:
   NODE_VERSION:
     required: false
     description: Node Version to Build Themes
-    default: 20.19.5
+    default: 26.13.1
   DB_SERVER:
     required: false
     description: Database Server for PrestaShop (mysql/mariadb)
@@ -68,6 +68,14 @@ runs:
       run: COMPOSER_PROCESS_TIMEOUT=600 composer install --ansi --prefer-dist --no-interaction --no-progress
       shell: bash
 
+    # The container only builds the assets that are missing
+    - name: Cache built assets
+      if: inputs.DISABLE_MAKE != 'true'
+      uses: ./.github/actions/cache-built-assets
+      with:
+        NODE_VERSION: ${{ inputs.NODE_VERSION }}
+        PRESTASHOP_DIR: ${{ inputs.PRESTASHOP_DIR }}
+
     # Docker to create the shop
     - name: Build and Run shop with docker (wait for ${{ env.URL_PING }})
       shell: bash
@@ -94,7 +102,8 @@ runs:
         cd ${{ inputs.PRESTASHOP_DIR }}
         if [[ "${{ inputs.DOCKER_DAEMON }}" = "true" ]]; then
           USER_ID=$(id -u) GROUP_ID=$(id -g) docker compose -f ${{ (inputs.DB_SERVER == 'mysql') && 'docker-compose.yml' || 'docker-compose.mariadb.yml' }} up -d prestashop-git --build
-          bash -c 'while [[ "$(curl -L -s -o /dev/null -w %{http_code} ${{ env.URL_FO }}${{ env.URL_PING }})" != "200" ]]; do sleep 5; done'
+          # 409 is the installer of a shop that is already installed
+          bash -c 'while [[ "$(curl -L -s -o /dev/null -w %{http_code} ${{ env.URL_FO }}${{ env.URL_PING }})" != @(200|409) ]]; do sleep 5; done'
         else
           USER_ID=$(id -u) GROUP_ID=$(id -g) docker compose -f ${{ (inputs.DB_SERVER == 'mysql') && 'docker-compose.yml' || 'docker-compose.mariadb.yml' }} up prestashop-git --build
         fi

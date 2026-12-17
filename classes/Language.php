@@ -17,6 +17,8 @@ use PrestaShop\PrestaShop\Core\Exception\CoreException;
 use PrestaShop\PrestaShop\Core\Language\LanguageInterface;
 use PrestaShop\PrestaShop\Core\Localization\CLDR\LocaleRepository;
 use PrestaShop\PrestaShop\Core\Localization\RTL\Processor as RtlStylesheetProcessor;
+use PrestaShop\PrestaShop\Core\Security\Exception\ZipExtractionException;
+use PrestaShop\PrestaShop\Core\Security\SafeZipExtractor;
 use PrestaShopBundle\Translation\TranslatorInterface;
 use Symfony\Component\Intl\Countries;
 
@@ -341,6 +343,7 @@ class LanguageCore extends ObjectModel implements LanguageInterface
         // Added natives mails files
         $mFiles = [
             'account.html', 'account.txt',
+            'backoffice_account.html', 'backoffice_account.txt',
             'backoffice_order.html', 'backoffice_order.txt',
             'bankwire.html', 'bankwire.txt',
             'cheque.html', 'cheque.txt',
@@ -1179,6 +1182,7 @@ class LanguageCore extends ObjectModel implements LanguageInterface
         if (isset(Context::getContext()->shop) && is_object(Context::getContext()->shop) && $id_shop === null) {
             $id_shop = (int) Context::getContext()->shop->id;
         }
+        $id_shop = (int) $id_shop;
 
         if (!isset(static::$countActiveLanguages[$id_shop])) {
             static::$countActiveLanguages[$id_shop] = Db::getInstance()->getValue('
@@ -1293,10 +1297,13 @@ class LanguageCore extends ObjectModel implements LanguageInterface
             return false;
         }
 
-        $zipArchive = new ZipArchive();
-        $zipArchive->open(self::getPathToCachedTranslationPack($locale));
-        $zipArchive->extractTo(self::SF_TRANSLATIONS_DIR);
-        $zipArchive->close();
+        try {
+            (new SafeZipExtractor())->extract(self::getPathToCachedTranslationPack($locale), self::SF_TRANSLATIONS_DIR);
+        } catch (ZipExtractionException $e) {
+            $errors[] = Context::getContext()->getTranslator()->trans('Language pack unavailable.', [], 'Admin.International.Notification');
+
+            return false;
+        }
 
         // As soon as new XLF catalogue is installed the translator catalogues are not up to date
         // anymore, so we force them to reload

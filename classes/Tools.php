@@ -12,9 +12,11 @@ use PrestaShop\PrestaShop\Core\Cache\Clearer\CacheClearerInterface;
 use PrestaShop\PrestaShop\Core\Foundation\Filesystem\FileSystem as PsFileSystem;
 use PrestaShop\PrestaShop\Core\Localization\Locale\Repository as LocaleRepository;
 use PrestaShop\PrestaShop\Core\Localization\LocaleInterface;
+use PrestaShop\PrestaShop\Core\Security\Exception\ZipExtractionException;
 use PrestaShop\PrestaShop\Core\Security\Hashing;
 use PrestaShop\PrestaShop\Core\Security\OpenSsl\OpenSSL;
 use PrestaShop\PrestaShop\Core\Security\PasswordGenerator;
+use PrestaShop\PrestaShop\Core\Security\SafeZipExtractor;
 use PrestaShop\PrestaShop\Core\Util\String\StringModifier;
 use PrestaShopBundle\Security\Admin\UserTokenManager;
 use Symfony\Component\Filesystem\Filesystem;
@@ -1943,7 +1945,6 @@ class ToolsCore
             $error = curl_error($curl);
             $httpStatus = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
             $redirectUrl = curl_getinfo($curl, CURLINFO_REDIRECT_URL);
-            curl_close($curl);
 
             // Hardened mode is used while importing untrusted data: a single unreachable
             // URL must not interrupt the import, so keep the failure silent there.
@@ -2160,7 +2161,7 @@ class ToolsCore
      *
      * @param string $url the remote location
      *
-     * @return bool|string false if failure, else the local filename
+     * @return bool|string false if failure, else the path of the local file, in the sandbox folder of the cache directory
      */
     public static function createFileFromUrl($url)
     {
@@ -2175,8 +2176,18 @@ class ToolsCore
         if (!$remoteFile) {
             return false;
         }
-        $localFile = @fopen(basename($url), 'wb');
+        $sandboxDir = _PS_CACHE_DIR_ . 'sandbox' . DIRECTORY_SEPARATOR;
+        if (!file_exists($sandboxDir) && !mkdir($sandboxDir, PsFileSystem::DEFAULT_MODE_FOLDER, true) && !is_dir($sandboxDir)) {
+            fclose($remoteFile);
+
+            return false;
+        }
+        // Unique name in the sandbox folder, the download never replaces an existing file
+        $localPath = $sandboxDir . uniqid('ps_download_', true) . '_' . basename($url);
+        $localFile = @fopen($localPath, 'xb');
         if (!$localFile) {
+            fclose($remoteFile);
+
             return false;
         }
 
@@ -2188,7 +2199,7 @@ class ToolsCore
         fclose($remoteFile);
         fclose($localFile);
 
-        return basename($url);
+        return $localPath;
     }
 
     public static function simplexml_load_file($url, $class_name = null)
@@ -2832,10 +2843,10 @@ class ToolsCore
 </IfModule>
 FileETag none
 
-# Enable GZIP compression for text, HTML, JavaScript, CSS, fonts and SVG files
+# Enable GZIP compression for text, HTML, JavaScript, CSS, JSON, XML, fonts, SVG and icon files
 <IfModule mod_deflate.c>
     <IfModule mod_filter.c>
-        AddOutputFilterByType DEFLATE text/html text/css text/javascript application/javascript application/x-javascript font/ttf application/x-font-ttf font/otf application/x-font-otf font/opentype image/svg+xml
+        AddOutputFilterByType DEFLATE text/html text/plain text/css text/javascript application/javascript application/x-javascript application/json text/xml application/xml font/ttf application/x-font-ttf font/otf application/x-font-otf font/opentype application/vnd.ms-fontobject image/svg+xml image/x-icon image/vnd.microsoft.icon
     </IfModule>
 </IfModule>\n\n";
             fwrite($write_fd, $cache_control);
@@ -3031,7 +3042,7 @@ FileETag none
             'addresses', 'address', 'authentication', 'cart', 'discount', 'footer',
             'get-file', 'header', 'history', 'identity', 'images.inc', 'init', 'my-account', 'order',
             'order-slip', 'order-detail', 'order-follow', 'order-return', 'order-confirmation', 'pagination', 'password',
-            'pdf-invoice', 'pdf-order-return', 'pdf-order-slip', 'product-sort', 'registration', 'search', 'statistics', 'attachment', 'guest-tracking',
+            'pdf-invoice', 'pdf-order-return', 'pdf-order-slip', 'product-sort', 'registration', 'search', 'statistics', 'guest-tracking',
         ];
         $tab['Files'] = [];
         if (Configuration::get('PS_REWRITING_SETTINGS')) {
@@ -3300,7 +3311,7 @@ exit;
     }
 
     /**
-     * Extract a zip file to the given directory
+     * Extract a zip file to the given directory, only when all its entries stay inside it
      *
      * @param string $from_file
      * @param string $to_dir
@@ -3313,12 +3324,13 @@ exit;
             mkdir($to_dir, PsFileSystem::DEFAULT_MODE_FOLDER);
         }
 
-        $zip = new ZipArchive();
-        if ($zip->open($from_file) === true && $zip->extractTo($to_dir) && $zip->close()) {
-            return true;
+        try {
+            (new SafeZipExtractor())->extract($from_file, $to_dir);
+        } catch (ZipExtractionException $e) {
+            return false;
         }
 
-        return false;
+        return true;
     }
 
     /**
@@ -4129,9 +4141,64 @@ exit;
                         'src' => 'URI',
                         'type' => 'Text',
                     ]);
+                    $def->addElement('audio', 'Block', 'Optional: (source, Flow) | (Flow, source) | Flow', 'Common', [
+                        'src' => 'URI',
+                        'type' => 'Text',
+                        'preload' => 'Enum#auto,metadata,none',
+                        'controls' => 'Bool',
+                        'autoplay' => 'Bool',
+                        'loop' => 'Bool',
+                        'muted' => 'Bool',
+                    ]);
+                    $def->addElement('picture', 'Block', 'Optional: (source, Flow) | (Flow, source) | Flow', 'Common');
+                    $def->addElement('track', 'Block', 'Empty', 'Common', [
+                        'src' => 'URI',
+                        'kind' => 'Enum#subtitles,captions,descriptions,chapters,metadata',
+                        'srclang' => 'Text',
+                        'label' => 'Text',
+                        'default' => 'Bool',
+                    ]);
+
+                    // HTML Purifier ships an XHTML 1.0 definition, so every HTML5 element is unknown to it and
+                    // its tags are dropped on save -- the content survives but the structure does not. These are
+                    // the sectioning, grouping and text-level elements, which carry no scripting or embedding
+                    // surface of their own: they are declared here rather than left to each merchant, because the
+                    // markup above already extends the same definition for the media elements.
+                    foreach (['section', 'article', 'aside', 'nav', 'header', 'footer', 'main', 'figure', 'figcaption'] as $sectioningElement) {
+                        $def->addElement($sectioningElement, 'Block', 'Flow', 'Common');
+                    }
+                    foreach (['mark', 'bdi'] as $textLevelElement) {
+                        $def->addElement($textLevelElement, 'Inline', 'Inline', 'Common');
+                    }
+                    $def->addElement('time', 'Inline', 'Inline', 'Common', ['datetime' => 'Text']);
+                    $def->addElement('data', 'Inline', 'Inline', 'Common', ['value' => 'Text']);
+                    $def->addElement('wbr', 'Inline', 'Empty', 'Common');
+                    $def->addElement('details', 'Block', 'Flow', 'Common', ['open' => 'Bool']);
+                    $def->addElement('summary', 'Block', 'Flow', 'Common');
+
                     if ($allow_style) {
                         $def->addElement('style', 'Block', 'Flow', 'Common', ['type' => 'Text']);
                     }
+
+                    // The XHTML 1.0 definition has no ARIA attribute and no hreflang. Widget states (aria-expanded...)
+                    // are left out: they need a script to stay true, and purified content cannot carry one.
+                    // Definition objects, not type names: 'Text' is the shared instance that img's required alt
+                    // marks as required, so every img without the new attribute would be removed.
+                    $anonymousModule = $def->getAnonymousModule();
+                    $anonymousModule->attr_collections['Common'] = array_merge(
+                        $anonymousModule->attr_collections['Common'] ?? [],
+                        [
+                            'aria-current' => new HTMLPurifier_AttrDef_Enum(['page', 'step', 'location', 'date', 'time', 'true', 'false']),
+                            'aria-describedby' => new HTMLPurifier_AttrDef_Text(),
+                            'aria-details' => new HTMLPurifier_AttrDef_Text(),
+                            'aria-hidden' => new HTMLPurifier_AttrDef_Enum(['true', 'false']),
+                            'aria-label' => new HTMLPurifier_AttrDef_Text(),
+                            'aria-labelledby' => new HTMLPurifier_AttrDef_Text(),
+                            'role' => new HTMLPurifier_AttrDef_Text(),
+                        ]
+                    );
+                    $def->addAttribute('a', 'hreflang', new HTMLPurifier_AttrDef_Lang());
+
                     Hook::exec('actionModifyHtmlPurifierConfig', [
                         'config' => &$config,
                     ]);

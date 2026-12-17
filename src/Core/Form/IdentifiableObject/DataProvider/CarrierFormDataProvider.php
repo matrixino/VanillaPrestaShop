@@ -71,9 +71,14 @@ class CarrierFormDataProvider implements FormDataProviderInterface
     {
         return [
             'general_settings' => [
+                'active' => false,
                 'grade' => 0,
                 'associated_shops' => $this->shopContext->getAssociatedShopIds(),
                 'group_access' => $this->groupDataProvider->getAllGroupIds(),
+            ],
+            'shipping_settings' => [
+                'has_additional_handling_fee' => false,
+                'is_free' => false,
             ],
         ];
     }
@@ -119,7 +124,7 @@ class CarrierFormDataProvider implements FormDataProviderInterface
         $ranges = [];
 
         // We retrieve zones to get the correct zone name
-        $zones = $this->zonesChoiceProvider->getChoices([]);
+        $zones = $this->zonesChoiceProvider->getChoices(['mark_inactive' => true]);
         $zones = array_flip($zones);
 
         // We choose the right symbol for the range in function of the ShippingMethod

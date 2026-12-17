@@ -93,6 +93,7 @@ class CarrierFormDataProviderTest extends TestCase
         $zonesChoiceProvider = $this->createMock(ZoneByIdChoiceProvider::class);
         $zonesChoiceProvider
             ->method('getChoices')
+            ->with(['mark_inactive' => true])
             ->willReturn([
                 'Zone A' => 1,
                 'Zone B' => 2,
@@ -177,11 +178,16 @@ class CarrierFormDataProviderTest extends TestCase
             $this->createMock(ZoneByIdChoiceProvider::class),
             $groupDataProvider
         );
-        $this->assertEquals([
+        $this->assertSame([
             'general_settings' => [
+                'active' => false,
                 'grade' => 0,
                 'associated_shops' => [2, 4],
                 'group_access' => [1, 2, 3],
+            ],
+            'shipping_settings' => [
+                'has_additional_handling_fee' => false,
+                'is_free' => false,
             ],
         ], $formDataProvider->getDefaultData());
     }

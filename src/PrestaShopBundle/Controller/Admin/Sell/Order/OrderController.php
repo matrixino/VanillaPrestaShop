@@ -11,6 +11,7 @@ use Exception;
 use InvalidArgumentException;
 use PrestaShop\PrestaShop\Adapter\Currency\CurrencyDataProvider;
 use PrestaShop\PrestaShop\Adapter\LegacyContext;
+use PrestaShop\PrestaShop\Adapter\Order\Repository\OrderRepository;
 use PrestaShop\PrestaShop\Adapter\PDF\DeliverySlipPdfGenerator;
 use PrestaShop\PrestaShop\Adapter\PDF\OrderInvoicePdfGenerator;
 use PrestaShop\PrestaShop\Adapter\Tools;
@@ -29,6 +30,7 @@ use PrestaShop\PrestaShop\Core\Domain\Order\Command\ChangeOrderInvoiceAddressCom
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\DeleteCartRuleFromOrderCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\DuplicateOrderCartCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\ResendOrderEmailCommand;
+use PrestaShop\PrestaShop\Core\Domain\Order\Command\SendOrderConfirmationCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\SendProcessOrderEmailCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\SetInternalOrderNoteCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\UpdateOrderShippingDetailsCommand;
@@ -58,9 +60,11 @@ use PrestaShop\PrestaShop\Core\Domain\Order\Product\Command\DeleteProductFromOrd
 use PrestaShop\PrestaShop\Core\Domain\Order\Product\Command\UpdateProductInOrderCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Query\GetOrderForViewing;
 use PrestaShop\PrestaShop\Core\Domain\Order\Query\GetOrderPreview;
+use PrestaShop\PrestaShop\Core\Domain\Order\Query\GetOrderProductsForViewing;
 use PrestaShop\PrestaShop\Core\Domain\Order\QueryResult\OrderForViewing;
 use PrestaShop\PrestaShop\Core\Domain\Order\QueryResult\OrderPreview;
 use PrestaShop\PrestaShop\Core\Domain\Order\QueryResult\OrderProductForViewing;
+use PrestaShop\PrestaShop\Core\Domain\Order\QueryResult\OrderProductsForViewing;
 use PrestaShop\PrestaShop\Core\Domain\Order\ValueObject\OrderId;
 use PrestaShop\PrestaShop\Core\Domain\Product\Exception\ProductOutOfStockException;
 use PrestaShop\PrestaShop\Core\Domain\Product\Exception\ProductSearchEmptyPhraseException;
@@ -563,6 +567,8 @@ class OrderController extends PrestaShopAdminController
 
         $updateOrderShippingForm = $this->createForm(UpdateOrderShippingType::class, [
             'new_carrier_id' => $orderForViewing->getCarrierId(),
+            'set_shipped_state' => false,
+            'send_in_transit_email' => true,
         ], [
             'order_id' => $orderId,
         ]);
@@ -1110,7 +1116,7 @@ class OrderController extends PrestaShopAdminController
      *
      * @return Response
      */
-    #[AdminSecurity("is_granted('create', request.get('_legacy_controller'))", redirectRoute: 'admin_orders_index')]
+    #[AdminSecurity("is_granted('update', request.get('_legacy_controller'))", redirectRoute: 'admin_orders_index')]
     public function addProductAction(
         int $orderId,
         Request $request,
@@ -1118,11 +1124,11 @@ class OrderController extends PrestaShopAdminController
         CurrencyDataProvider $currencyDataProvider,
         FeatureFlagStateCheckerInterface $featureFlagStateChecker,
     ): Response {
-        /** @var OrderForViewing $orderForViewing */
-        $orderForViewing = $this->dispatchQuery(new GetOrderForViewing($orderId, QuerySorting::DESC));
+        /** @var OrderProductsForViewing $previousProductsForViewing */
+        $previousProductsForViewing = $this->dispatchQuery(GetOrderProductsForViewing::all($orderId, QuerySorting::DESC));
 
         $previousProducts = [];
-        foreach ($orderForViewing->getProducts()->getProducts() as $orderProductForViewing) {
+        foreach ($previousProductsForViewing->getProducts() as $orderProductForViewing) {
             $previousProducts[$orderProductForViewing->getOrderDetailId()] = $orderProductForViewing;
         }
 
@@ -1219,8 +1225,8 @@ class OrderController extends PrestaShopAdminController
     public function getProductPricesAction(int $orderId): Response
     {
         try {
-            $orderForViewing = $this->dispatchQuery(new GetOrderForViewing($orderId));
-            $productsForViewing = $orderForViewing->getProducts();
+            /** @var OrderProductsForViewing $productsForViewing */
+            $productsForViewing = $this->dispatchQuery(GetOrderProductsForViewing::all($orderId));
             $productList = $productsForViewing->getProducts();
 
             $result = [];
@@ -1338,7 +1344,9 @@ class OrderController extends PrestaShopAdminController
                         $orderId,
                         (int) $data['current_order_carrier_id'],
                         (int) $data['new_carrier_id'],
-                        $data['tracking_number']
+                        $data['tracking_number'],
+                        $data['set_shipped_state'],
+                        $data['send_in_transit_email'],
                     )
                 );
 
@@ -1352,6 +1360,8 @@ class OrderController extends PrestaShopAdminController
                         'Admin.Orderscustomers.Notification'
                     )
                 );
+            } catch (ChangeOrderStatusException $e) {
+                $this->handleChangeOrderStatusException($e);
             } catch (Exception $e) {
                 $this->addFlash('error', $this->getErrorMessageForException($e, $this->getErrorMessages($e)));
             }
@@ -1848,6 +1858,30 @@ class OrderController extends PrestaShopAdminController
         return $this->redirectToRoute('admin_orders_view', [
             'orderId' => $orderId,
         ]);
+    }
+
+    /**
+     * Send the customer an order confirmation from the order page.
+     */
+    #[AdminSecurity("is_granted('update', 'AdminOrders')", redirectRoute: 'admin_orders_view', redirectQueryParamsToKeep: ['orderId'], message: 'You do not have permission to edit this.')]
+    public function sendConfirmationAction(int $orderId, OrderRepository $orderRepository): RedirectResponse
+    {
+        try {
+            // Check that the employee can access the shop that owns the order
+            $command = new SendOrderConfirmationCommand($orderId);
+            $order = $orderRepository->get($command->getOrderId());
+            if (!$this->getEmployeeContext()->hasAuthorizationOnShop((int) $order->id_shop)) {
+                throw new OrderNotFoundException($command->getOrderId());
+            }
+
+            // Send the email and display the result on the order page
+            $this->dispatchCommand($command);
+            $this->addFlash('success', $this->trans('The order confirmation was resent to the customer.', [], 'Admin.Orderscustomers.Notification'));
+        } catch (Exception $e) {
+            $this->addFlash('error', $this->getErrorMessageForException($e, $this->getErrorMessages($e)));
+        }
+
+        return $this->redirectToRoute('admin_orders_view', ['orderId' => $orderId]);
     }
 
     /**

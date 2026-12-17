@@ -926,14 +926,15 @@ class CartRuleCore extends ObjectModel
         // Check if the free gift product is still available.
         // Skip for finalized orders (useOrderPrices = true) to avoid removing already-placed cart rules
         // if the gift product later becomes unavailable.
-        if (self::isDiscountFeatureFlagEnabled() && (int) $this->gift_product && !$useOrderPrices) {
+        if ((int) $this->gift_product && !$useOrderPrices) {
             $giftProduct = new Product((int) $this->gift_product);
 
             if (!Validate::isLoadedObject($giftProduct)) {
                 return (!$display_error) ? false : $this->trans('The gift product does not exist.', [], 'Shop.Notifications.Error');
             }
 
-            if (!(int) $giftProduct->available_for_order) {
+            // A gift that cannot be ordered blocks the checkout and the customer cannot remove it from the cart
+            if (!(int) $giftProduct->active || !(int) $giftProduct->available_for_order) {
                 return (!$display_error) ? false : $this->trans('The gift product is not available for order.', [], 'Shop.Notifications.Error');
             }
 
@@ -1567,7 +1568,7 @@ class CartRuleCore extends ObjectModel
                 $basePriceContainsDiscount = isset($basePriceForPercentReduction) && $order_total === $basePriceForPercentReduction;
                 foreach ($context->cart->getCartRules(CartRule::FILTER_ACTION_GIFT, false) as $cart_rule) {
                     $freeProductsPrice = Tools::ps_round($cart_rule['obj']->getContextualValue($use_tax, $context, CartRule::FILTER_ACTION_GIFT, $package), Context::getContext()->getComputingPrecision());
-                    if ($basePriceContainsDiscount && isset($basePriceForPercentReduction)) {
+                    if ($basePriceContainsDiscount) {
                         // Gifts haven't been excluded yet, we need to do it
                         $basePriceForPercentReduction -= $freeProductsPrice;
                     }
@@ -1581,7 +1582,7 @@ class CartRuleCore extends ObjectModel
                             $roundTotal = $use_tax ? $product['total_wt'] : $product['total'];
                             $excludedReduction = Tools::ps_round($roundTotal, Context::getContext()->getComputingPrecision());
                             $order_total -= $excludedReduction;
-                            if ($basePriceContainsDiscount && isset($basePriceForPercentReduction)) {
+                            if ($basePriceContainsDiscount) {
                                 $basePriceForPercentReduction -= $excludedReduction;
                             }
                         }

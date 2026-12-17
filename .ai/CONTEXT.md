@@ -4,6 +4,7 @@
 > For cross-domain naming traps and identity gotchas, see [GOTCHAS.md](GOTCHAS.md).
 > For multi-store scoping (ShopConstraint, AbstractMultistoreConfiguration), see [MULTISTORE.md](MULTISTORE.md).
 > For the service-container / kernel topology (3 Symfony kernels vs the hand-built FO legacy container, and where service definitions live), see [CONTAINERS.md](CONTAINERS.md).
+> For reviewing a pull request (severity and format of a finding), see [REVIEW.md](REVIEW.md).
 
 ## Project overview
 
@@ -69,7 +70,8 @@ Breaking changes are only allowed in major versions. See [ADR 0017](https://gith
 | Behavior | Behat | `tests/Integration/Behaviour/` |
 | UI | Playwright | `tests/UI/` |
 
-- **New behavior / bug fix must come with a test.** Add or adjust a unit test on the class actually touched; prefer Behat for command/handler behavior; if an existing E2E covers the area, unskip it and re-run rather than leaving a `@todo`/skip in place.
+- **New behavior / bug fix must come with a test.** Add or adjust a test on the class actually touched (unit when the class lends itself to it, integration otherwise); prefer Behat for command/handler behavior; if an existing E2E covers the area, unskip it and re-run rather than leaving a `@todo`/skip in place.
+- **Tests never shape the production code.** Do not add a constructor parameter, an injected closure, a widened visibility or a dependency only so a test can reach the code: a seam the production code itself benefits from (an injected clock, a filesystem, a repository interface) is design, a parameter only the test passes is not. A class that is not suited to unit tests (cache clearing, file locks, kernel boot…) gets an integration test instead; when no test is realistic, the PR says why and how the change was verified.
 
 ## PR hygiene
 
@@ -81,6 +83,8 @@ Common slips unrelated to the feature itself — check before pushing:
 - **Squash noise commits** (review fixups, reverts) so history stays readable.
 - **Target the lowest applicable branch** (`9.2.x` for bug fixes, `develop` for features) — see Branching & Versioning above.
 
+`php .ai/bin/check-conventions.php <target branch>` checks a branch diff before pushing: the context files it falls under, the slips above that a script can see, and the coding standards of the added code.
+
 ## Skills
 
 | Skill | Path | Trigger |
@@ -89,6 +93,7 @@ Common slips unrelated to the feature itself — check before pushing:
 | `domain-context-generator` | [skills/domain-context-generator/SKILL.md](skills/domain-context-generator/SKILL.md) | "generate context for [Domain]" |
 | `component-context-generator` | [skills/component-context-generator/SKILL.md](skills/component-context-generator/SKILL.md) | "generate context for [Component]" |
 | `create-pr` | [skills/create-pr/SKILL.md](skills/create-pr/SKILL.md) | "create a PR", "open a pull request", "submit a PR" |
+| `review-pr` | [skills/review-pr/SKILL.md](skills/review-pr/SKILL.md) | "review PR #N", "review this pull request", "pre-review my PR" |
 
 ## Domain contexts
 
@@ -98,7 +103,7 @@ Domains: Address, Alias, ApiClient, Attachment, AttributeGroup, Carrier, Cart, C
 
 ## Component contexts
 
-All 28 shared infrastructure components have a context file at `Component/{ComponentName}/CONTEXT.md`.
+All 29 shared infrastructure components have a context file at `Component/{ComponentName}/CONTEXT.md`.
 
 Components: AdminAPI, BackOfficeHelp, Behat, Configuration, Console, Context, ContextStateManager, Controller, Cookie, CQRS, Database, Export, ExtraProperty, FacetedSearch, Forms, Grid, Hook, Import, Javascript, Link, Locale, MailTemplate, Migration, Playwright, PositionUpdater, Router, Smarty, TinyMCE, Twig
 

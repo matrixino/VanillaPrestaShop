@@ -12,6 +12,7 @@ use Address;
 use Behat\Gherkin\Node\PyStringNode;
 use Behat\Gherkin\Node\TableNode;
 use Cart;
+use Combination;
 use Configuration;
 use Context;
 use Currency;
@@ -27,6 +28,7 @@ use PrestaShop\PrestaShop\Core\Domain\Order\Command\BulkChangeOrderStatusCommand
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\ChangeOrderCurrencyCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\DeleteCartRuleFromOrderCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\DuplicateOrderCartCommand;
+use PrestaShop\PrestaShop\Core\Domain\Order\Command\SendOrderConfirmationCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\SetInternalOrderNoteCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Command\UpdateOrderStatusCommand;
 use PrestaShop\PrestaShop\Core\Domain\Order\Exception\CannotFindProductInOrderException;
@@ -67,6 +69,9 @@ use TaxManagerFactory;
 use Tests\Integration\Behaviour\Features\Context\CommonFeatureContext;
 use Tests\Integration\Behaviour\Features\Context\SharedStorage;
 use Tests\Integration\Behaviour\Features\Context\Util\PrimitiveUtils;
+use Tests\Integration\Utility\OrderCartRulesOverridingPaymentModuleFake;
+use Tests\Integration\Utility\OrderCartRulesPaymentModuleFake;
+use Tests\Integration\Utility\OrderCreationFailingPaymentModuleFake;
 use Tests\Resources\TestCase\ExtendedTestCaseMethodsTrait;
 
 class OrderFeatureContext extends AbstractDomainFeatureContext
@@ -137,6 +142,96 @@ class OrderFeatureContext extends AbstractDomainFeatureContext
         );
 
         SharedStorage::getStorage()->set($orderReference, $orderId->getValue());
+    }
+
+    /**
+     * @Given I clear the test mailbox
+     */
+    public function clearTestMailbox(): void
+    {
+        $this->getMailDevClient()->deleteAllEmails();
+    }
+
+    /**
+     * @When I resend the confirmation for order :orderReference
+     */
+    public function resendOrderConfirmation(string $orderReference): void
+    {
+        $this->getCommandBus()->handle(new SendOrderConfirmationCommand($this->referenceToId($orderReference)));
+    }
+
+    /**
+     * @Then :email should receive one confirmation for order :orderReference with the following lines:
+     */
+    public function assertOrderConfirmationReceived(string $email, string $orderReference, TableNode $lines): void
+    {
+        // Wait for delivery and check the recipient and subject
+        $messages = $this->getMailDevClient()->waitForEmails(1);
+        Assert::assertCount(1, $messages);
+        $message = $messages[0];
+        Assert::assertSame($email, $message['to'][0]['address']);
+        Assert::assertSame('Order confirmation', $message['subject']);
+
+        // Check the order reference and the visible content of the rendered email
+        $order = new Order($this->referenceToId($orderReference));
+        Assert::assertStringContainsString($order->getUniqReference(), $message['text']);
+        $body = html_entity_decode(strip_tags(str_replace('</td>', ' </td>', $message['html'])), ENT_QUOTES | ENT_HTML5);
+        $body = preg_replace('/\s+/u', ' ', $body);
+        foreach ($lines->getRows() as [$line]) {
+            Assert::assertStringContainsString($line, $body);
+        }
+    }
+
+    /**
+     * @When I validate cart :cartReference with a payment module failing to create the order
+     */
+    public function validateCartWithOrderCreationFailingPaymentModule(string $cartReference): void
+    {
+        $cartId = (int) SharedStorage::getStorage()->get($cartReference);
+
+        try {
+            (new OrderCreationFailingPaymentModuleFake())->validateOrder(
+                $cartId,
+                (int) Configuration::get('PS_OS_BANKWIRE'),
+                (new Cart($cartId))->getOrderTotal()
+            );
+        } catch (PrestaShopException $e) {
+            $this->setLastException($e);
+        }
+    }
+
+    /**
+     * @When I validate cart :cartReference with a payment module overriding the order cart rules creation
+     */
+    public function validateCartWithOrderCartRulesOverridingPaymentModule(string $cartReference): void
+    {
+        $cartId = (int) SharedStorage::getStorage()->get($cartReference);
+
+        (new OrderCartRulesOverridingPaymentModuleFake())->validateOrder(
+            $cartId,
+            (int) Configuration::get('PS_OS_BANKWIRE'),
+            (new Cart($cartId))->getOrderTotal()
+        );
+    }
+
+    /**
+     * @When I add the cart rules of cart :cartReference to order :orderReference with a payment module validating orders on its own
+     */
+    public function addCartRulesToOrderWithOwnOrderValidation(string $cartReference, string $orderReference): void
+    {
+        (new OrderCartRulesPaymentModuleFake())->addCartRulesToOrder(
+            new Order((int) SharedStorage::getStorage()->get($orderReference)),
+            new Cart((int) SharedStorage::getStorage()->get($cartReference)),
+            (int) Configuration::get('PS_OS_BANKWIRE')
+        );
+    }
+
+    /**
+     * @Then I should get error that the order creation failed
+     */
+    public function assertLastErrorIsOrderCreationFailure(): void
+    {
+        $this->assertLastErrorIs(PrestaShopException::class);
     }
 
     /**
@@ -1857,6 +1952,28 @@ class OrderFeatureContext extends AbstractDomainFeatureContext
         $foundProduct = $this->getProductByName($productReference);
         $product = new Product($foundProduct->getProductId());
         $product->delete();
+    }
+
+    /**
+     * @When I delete combination :combinationReference of product :productReference from catalogue
+     *
+     * @param string $combinationReference
+     * @param string $productReference
+     */
+    public function removeCombinationFromCatalogue(string $combinationReference, string $productReference)
+    {
+        $foundProduct = $this->getProductByName($productReference);
+        $product = new Product($foundProduct->getProductId());
+
+        foreach ($product->getAttributeCombinations() as $attributeCombination) {
+            if ($attributeCombination['reference'] === $combinationReference) {
+                (new Combination((int) $attributeCombination['id_product_attribute']))->delete();
+
+                return;
+            }
+        }
+
+        throw new RuntimeException(sprintf('Combination "%s" of product "%s" was not found', $combinationReference, $productReference));
     }
 
     /**

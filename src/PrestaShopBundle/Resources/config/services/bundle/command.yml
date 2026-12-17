@@ -45,6 +45,8 @@ services:
 
   PrestaShopBundle\Command\ModuleCommand:
     autowire: true
+    arguments:
+      $queryBus: '@prestashop.core.query_bus'
     tags:
       - 'console.command'
 
@@ -95,6 +97,7 @@ services:
       $translationCatalogueExporter: '@prestashop.translation.export.translation_catalogue'
       $filesystem: '@filesystem'
       $moduleDir: '%prestashop.module_dir%'
+      $zipExtractor: '@PrestaShop\PrestaShop\Core\Security\SafeZipExtractor'
     tags:
       - 'console.command'
 

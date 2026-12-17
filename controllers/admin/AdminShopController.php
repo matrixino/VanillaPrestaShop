@@ -70,7 +70,8 @@ class AdminShopControllerCore extends AdminController
 
     public function viewAccess($disable = false)
     {
-        return Configuration::get('PS_MULTISHOP_FEATURE_ACTIVE');
+        // The multistore feature being enabled does not replace the permission of the employee on the tab
+        return Configuration::get('PS_MULTISHOP_FEATURE_ACTIVE') && parent::viewAccess($disable);
     }
 
     public function initPageHeaderToolbar()
@@ -481,14 +482,14 @@ class AdminShopControllerCore extends AdminController
             $this->fields_form['input'][] = [
                 'type' => 'hidden',
                 'name' => 'id_shop_group',
-                'default' => isset($group) ? $group->name : '',
+                'default' => $group->name,
             ];
             $this->fields_form['input'][] = [
                 'type' => 'textShopGroup',
                 'label' => $this->trans('Shop group', [], 'Admin.Shopparameters.Feature'),
                 'desc' => $this->trans('You can\'t edit the shop group because the current shop belongs to a group with the "share" option enabled.', [], 'Admin.Shopparameters.Help'),
                 'name' => 'id_shop_group',
-                'value' => isset($group) ? $group->name : '',
+                'value' => $group->name,
             ];
         }
 

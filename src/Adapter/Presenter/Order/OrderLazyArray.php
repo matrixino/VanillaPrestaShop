@@ -182,6 +182,7 @@ class OrderLazyArray extends AbstractLazyArray
             $orderProduct['quantity'] = $orderProduct['product_quantity'];
             $orderProduct['id_product'] = $orderProduct['product_id'];
             $orderProduct['id_product_attribute'] = $orderProduct['product_attribute_id'];
+            $orderProduct['cover'] = null;
 
             $productPrice = $includeTaxes ? 'product_price_wt' : 'product_price';
             $totalPrice = $includeTaxes ? 'total_wt' : 'total_price';
@@ -226,7 +227,7 @@ class OrderLazyArray extends AbstractLazyArray
         OrderReturn::addReturnedQuantity($orderProducts, $order->id);
         $orderProducts = $this->cartPresenter->addCustomizedData($orderProducts, $cart);
 
-        return $this->addOrderReferenceToCustomizationFileUrls($orderProducts);
+        return $this->addOrderOwnershipProofToCustomizationFileUrls($orderProducts);
     }
 
     /**
@@ -543,7 +544,11 @@ class OrderLazyArray extends AbstractLazyArray
         ];
     }
 
-    private function addOrderReferenceToCustomizationFileUrls(array $products): array
+    /**
+     * Customization files are served by UploadController only to the owner of the cart they were
+     * uploaded in, or to a visitor proving ownership of the order with its reference AND secure key.
+     */
+    private function addOrderOwnershipProofToCustomizationFileUrls(array $products): array
     {
         /**
          * @param array|string $url
@@ -556,10 +561,13 @@ class OrderLazyArray extends AbstractLazyArray
                     $imageUrl[$key] = $addReferenceFunction($url);
                 }
             } else {
-                // deconstruct the url and rebuild it with the reference query added
+                // deconstruct the url and rebuild it with the order reference and secure key added
                 $parsedUrl = parse_url($imageUrl);
                 parse_str($parsedUrl['query'] ?? '', $parsedQuery);
-                $newQuery = http_build_query(array_merge($parsedQuery, ['reference' => $this->order->reference]));
+                $newQuery = http_build_query(array_merge($parsedQuery, [
+                    'reference' => $this->order->reference,
+                    'secure_key' => $this->order->secure_key,
+                ]));
                 $imageUrl = http_build_url(array_merge($parsedUrl, ['query' => $newQuery]));
             }
 

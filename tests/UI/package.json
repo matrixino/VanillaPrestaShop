@@ -118,7 +118,7 @@
     "dotenv": "^18.0.5",
     "mocha": "^11.8.0",
     "mochawesome": "^7.1.4",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.26.1",
     "semver": "^7.8.5"
   },
   "devDependencies": {
@@ -129,7 +129,7 @@
     "@types/node": "^26.6.6",
     "@types/semver": "^7.8.0",
     "@typescript-eslint/eslint-plugin": "^8.72.1",
-    "@typescript-eslint/parser": "^8.72.1",
+    "@typescript-eslint/parser": "^8.74.0",
     "babel-eslint": "^10.1.0",
     "eslint": "^8.57.1",
     "eslint-config-airbnb-base": "^15.0.0",

@@ -9,10 +9,10 @@ namespace PrestaShop\PrestaShop\Adapter\OrderState\CommandHandler;
 
 use OrderState;
 use PrestaShop\PrestaShop\Adapter\Domain\LocalizedObjectModelTrait;
+use PrestaShop\PrestaShop\Adapter\OrderState\Validate\OrderStateValidator;
 use PrestaShop\PrestaShop\Core\CommandBus\Attributes\AsCommandHandler;
 use PrestaShop\PrestaShop\Core\Domain\OrderState\Command\EditOrderStateCommand;
 use PrestaShop\PrestaShop\Core\Domain\OrderState\CommandHandler\EditOrderStateHandlerInterface;
-use PrestaShop\PrestaShop\Core\Domain\OrderState\Exception\MissingOrderStateRequiredFieldsException;
 use PrestaShop\PrestaShop\Core\Domain\OrderState\Exception\OrderStateException;
 use PrestaShop\PrestaShop\Core\Domain\OrderState\OrderStateFileUploaderInterface;
 
@@ -34,8 +34,10 @@ final class EditOrderStateHandler extends AbstractOrderStateHandler implements E
     /**
      * @param OrderStateFileUploaderInterface $fileUploader
      */
-    public function __construct(OrderStateFileUploaderInterface $fileUploader)
-    {
+    public function __construct(
+        OrderStateFileUploaderInterface $fileUploader,
+        private readonly OrderStateValidator $orderStateValidator,
+    ) {
         $this->fileUploader = $fileUploader;
     }
 
@@ -48,6 +50,12 @@ final class EditOrderStateHandler extends AbstractOrderStateHandler implements E
         $orderState = new OrderState($orderStateId->getValue());
 
         $this->assertOrderStateWasFound($orderStateId, $orderState);
+
+        // The templates are checked whatever the send e-mail flag, so that no invalid template can be stored and
+        // then used once the e-mails are enabled by a later partial update
+        if (null !== $command->getTemplate()) {
+            $this->orderStateValidator->assertTemplatesExist($command->getTemplate());
+        }
 
         $this->updateOrderStateWithCommandData($orderState, $command);
 
@@ -64,26 +72,6 @@ final class EditOrderStateHandler extends AbstractOrderStateHandler implements E
         if ($command->getFilePathName()) {
             $this->fileUploader->upload($command->getFilePathName(), $orderStateId->getValue(), $command->getFileSize());
         }
-    }
-
-    /**
-     * @throws MissingOrderStateRequiredFieldsException
-     */
-    protected function assertRequiredFieldsAreNotMissing(OrderState $orderState)
-    {
-        // Check that we have templates for all languages when send_email is on
-        $haveMissingTemplates = (
-            !is_array($orderState->template)
-            || count($orderState->template) != count(array_filter($orderState->template, function ($v) {
-                return (bool) strlen($v);
-            }))
-        );
-
-        if (true === $orderState->send_email && true === $haveMissingTemplates) {
-            throw new MissingOrderStateRequiredFieldsException(['template'], 'One or more required fields for order state are missing. Missing fields are: template');
-        }
-
-        parent::assertRequiredFieldsAreNotMissing($orderState);
     }
 
     private function updateOrderStateWithCommandData(OrderState $orderState, EditOrderStateCommand $command)
@@ -112,10 +100,10 @@ final class EditOrderStateHandler extends AbstractOrderStateHandler implements E
 
         if (null !== $command->isSendEmailEnabled()) {
             $orderState->send_email = $command->isSendEmailEnabled();
+        }
 
-            if ($orderState->send_email && null !== $command->getTemplate()) {
-                $this->fillLocalizedValues($orderState, 'template', $command->getTemplate(), $propertiesToUpdate);
-            }
+        if (null !== $command->getTemplate()) {
+            $this->fillLocalizedValues($orderState, 'template', $command->getTemplate(), $propertiesToUpdate);
         }
 
         if (null !== $command->isPdfInvoice()) {

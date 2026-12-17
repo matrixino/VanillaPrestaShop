@@ -2405,13 +2405,14 @@ class ProductCore extends ObjectModel
     {
         return
             Db::getInstance()->execute(
-                'DELETE FROM `' . _DB_PREFIX_ . 'search_index`
-                WHERE `id_product` = ' . (int) $this->id
+                'DELETE sw FROM `' . _DB_PREFIX_ . 'search_word` sw
+                INNER JOIN `' . _DB_PREFIX_ . 'search_index` si ON (sw.id_word=si.id_word AND si.id_product = ' . (int) $this->id . ')
+                LEFT JOIN `' . _DB_PREFIX_ . 'search_index` si2 ON (sw.id_word=si2.id_word AND si2.id_product != ' . (int) $this->id . ')
+                WHERE si2.id_word IS NULL;'
             )
             && Db::getInstance()->execute(
-                'DELETE sw FROM `' . _DB_PREFIX_ . 'search_word` sw
-                LEFT JOIN `' . _DB_PREFIX_ . 'search_index` si ON (sw.id_word=si.id_word)
-                WHERE si.id_word IS NULL;'
+                'DELETE FROM `' . _DB_PREFIX_ . 'search_index`
+                WHERE `id_product` = ' . (int) $this->id
             );
     }
 
@@ -4177,13 +4178,13 @@ class ProductCore extends ObjectModel
         // has already been updated, this is only useful when the order has not yet been created.
         // @todo This logic should probably be moved somewhere else, this method should not do anything with orders.
         $nbProductInCart = 0;
-        if ($cart && empty(Order::getByCartId($cart->id))) {
+        if ($cart) {
             /*
              * Now, we get the quantity of the product in cart. This method is clever and in deep_quantity,
              * it will get us the quantity products in all the packs, if there are some in the cart, not just standard products.
              */
             $cartProduct = $cart->getProductQuantity($idProduct, $idProductAttribute, $idCustomization);
-            if (!empty($cartProduct['deep_quantity'])) {
+            if (!empty($cartProduct['deep_quantity']) && !Order::getIdByCartId((int) $cart->id)) {
                 $nbProductInCart = $cartProduct['deep_quantity'];
             }
         }
@@ -6671,6 +6672,13 @@ class ProductCore extends ObjectModel
         // If group feature is disabled in performance configuration, we don't check anything and allow access
         if (!Group::isFeatureActive()) {
             return true;
+        }
+
+        // A customer can belong to several groups: when none is passed, check those of the context
+        // customer through the customer branch below rather than the default group alone. A visitor
+        // with no customer keeps the current group.
+        if (!$id_customer && Validate::isLoadedObject(Context::getContext()->customer)) {
+            $id_customer = (int) Context::getContext()->customer->id;
         }
 
         $cache_id = 'Product::checkAccess_' . (int) $id_product . '-' . (int) $id_customer . (!$id_customer ? '-' . (int) Group::getCurrent()->id : '');

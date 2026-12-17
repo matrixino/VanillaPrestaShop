@@ -4,12 +4,13 @@
  * docs/licenses/LICENSE.txt file that was distributed with this source code.
  */
 
+use PrestaShop\PrestaShop\Adapter\CartRule\CartRuleQuantityReserver;
 use PrestaShop\PrestaShop\Adapter\MailTemplate\MailPartialTemplateRenderer;
+use PrestaShop\PrestaShop\Adapter\Order\OrderConfirmationSender;
+use PrestaShop\PrestaShop\Adapter\Order\OrderCreationLock;
 use PrestaShop\PrestaShop\Adapter\Shipment\OrderShipmentCreator;
-use PrestaShop\PrestaShop\Adapter\Shipment\OrderShipmentService;
 use PrestaShop\PrestaShop\Adapter\Shipment\ShipmentShippingCostUpdater;
 use PrestaShop\PrestaShop\Adapter\StockManager;
-use PrestaShop\PrestaShop\Core\Addon\Module\ModuleManagerBuilder;
 use PrestaShop\PrestaShop\Core\FeatureFlag\FeatureFlagSettings;
 use PrestaShop\PrestaShop\Core\FeatureFlag\FeatureFlagStateCheckerInterface;
 
@@ -25,6 +26,22 @@ abstract class PaymentModuleCore extends Module
 
     /** @var MailPartialTemplateRenderer|null */
     protected $partialRenderer;
+
+    /**
+     * Cart rules whose quantity was taken by the current validateOrder() call
+     *
+     * @var array<int, true>
+     */
+    private $reservedCartRules = [];
+
+    /**
+     * Orders created by the current validateOrder() call that use the quantity of their cart rules
+     *
+     * @var int[]
+     */
+    private $orderIdsUsingCartRuleQuantities = [];
+
+    private ?OrderCreationLock $orderCreationLock = null;
 
     public function install()
     {
@@ -204,6 +221,75 @@ abstract class PaymentModuleCore extends Module
         ?Shop $shop = null,
         ?string $order_reference = null
     ) {
+        $orderCreationLock = $this->getOrderCreationLock();
+        if (!$orderCreationLock->acquire((int) $id_cart)) {
+            PrestaShopLogger::addLog('PaymentModule::validateOrder - Another order is already being created from this cart', 3, null, 'Cart', (int) $id_cart, true);
+
+            throw new PrestaShopException('Error processing order. Another order is already being created from this cart.');
+        }
+
+        try {
+            $this->reservedCartRules = [];
+            $this->orderIdsUsingCartRuleQuantities = [];
+
+            try {
+                return $this->validateOrderWithCartRuleReservations(
+                    $id_cart,
+                    $id_order_state,
+                    $amount_paid,
+                    $payment_method,
+                    $message,
+                    $extra_vars,
+                    $currency_special,
+                    $dont_touch_amount,
+                    $secure_key,
+                    $shop,
+                    $order_reference
+                );
+            } finally {
+                // Also gives back the quantities taken when the validation stops on an exception
+                $this->releaseUnusedCartRuleQuantities();
+            }
+        } finally {
+            $orderCreationLock->release((int) $id_cart);
+        }
+    }
+
+    /**
+     * Same contract as validateOrder(). Must only run while the cart's OrderCreationLock is held,
+     * so that the "order already placed" check and the order INSERTs cannot interleave with
+     * another request on the same cart. The cart rule quantities it takes and that no order uses
+     * are given back by validateOrder() once it ends, whether it returns or throws.
+     *
+     * @param int $id_cart
+     * @param int $id_order_state
+     * @param float $amount_paid
+     * @param string $payment_method
+     * @param string|null $message
+     * @param array $extra_vars
+     * @param int|null $currency_special
+     * @param bool $dont_touch_amount
+     * @param string|bool $secure_key
+     * @param Shop|null $shop
+     * @param string|null $order_reference
+     *
+     * @return bool
+     *
+     * @throws PrestaShopException
+     */
+    private function validateOrderWithCartRuleReservations(
+        $id_cart,
+        $id_order_state,
+        $amount_paid,
+        $payment_method,
+        $message,
+        $extra_vars,
+        $currency_special,
+        $dont_touch_amount,
+        $secure_key,
+        ?Shop $shop,
+        ?string $order_reference
+    ) {
         if (self::DEBUG_MODE) {
             PrestaShopLogger::addLog('PaymentModule::validateOrder - Function called', 1, null, 'Cart', (int) $id_cart, true);
         }
@@ -215,7 +301,6 @@ abstract class PaymentModuleCore extends Module
             'id_order_state' => &$id_order_state,
             'payment_method' => $payment_method,
         ]);
-        $orderShipmentService = $this->get(OrderShipmentService::class);
 
         $this->context->cart = new Cart((int) $id_cart);
         $this->context->customer = new Customer((int) $this->context->cart->id_customer);
@@ -303,9 +388,20 @@ abstract class PaymentModuleCore extends Module
         foreach ($cart_rules as $cart_rule) {
             $rule = new CartRule((int) $cart_rule['obj']->id);
             if (Validate::isLoadedObject($rule)) {
-                if ($error = $rule->checkValidity($this->context, true, true)) {
+                $error = $rule->checkValidity($this->context, true, true);
+                // A cart rule with a limited quantity takes its unit now, so that orders validated
+                // at the same time cannot use more units than available
+                if (!$error && $rule->quantity !== null) {
+                    if ($this->getCartRuleQuantityReserver()->reserve((int) $rule->id)) {
+                        $this->reservedCartRules[(int) $rule->id] = true;
+                    } else {
+                        $error = $this->trans('This voucher has already been used', [], 'Shop.Notifications.Error');
+                    }
+                }
+                if ($error) {
                     $this->context->cart->removeCartRule((int) $rule->id);
                     if (!empty($this->context->customer->id) && !empty($rule->code)) {
+                        $this->releaseUnusedCartRuleQuantities();
                         Tools::redirect($this->context->link->getPageLink(
                             'order',
                             null,
@@ -394,6 +490,10 @@ abstract class PaymentModuleCore extends Module
             $order_list[] = $order;
             $order_detail_list[] = $orderData['orderDetail'];
         }
+        // Orders in error or canceled do not use the quantity of their cart rules
+        if ($id_order_state != Configuration::get('PS_OS_ERROR') && $id_order_state != Configuration::get('PS_OS_CANCELED')) {
+            $this->orderIdsUsingCartRuleQuantities = array_map(static fn (Order $order): int => (int) $order->id, $order_list);
+        }
         // The country can only change if the address used for the calculation is the delivery address, and if multi-shipping is activated
         if (Configuration::get('PS_TAX_ADDRESS_TYPE') == 'id_address_delivery' && isset($context_country)) {
             $this->context->country = $context_country;
@@ -464,111 +564,8 @@ abstract class PaymentModuleCore extends Module
             // $orderDetail = new OrderDetail(null, null, $this->context);
             // $orderDetail->createList($order, $this->context->cart, $id_order_state);
 
-            // Construct order detail table for the email
-            $virtual_product = true;
-
-            $product_var_tpl_list = [];
-            foreach ($order->product_list as $product) {
-                $price = Product::getPriceStatic((int) $product['id_product'], false, $product['id_product_attribute'] ? (int) $product['id_product_attribute'] : null, 6, null, false, true, $product['cart_quantity'], false, (int) $order->id_customer, (int) $order->id_cart, (int) $order->{Configuration::get('PS_TAX_ADDRESS_TYPE')}, $specific_price, true, true, null, true, $product['id_customization']);
-                $price_wt = Product::getPriceStatic((int) $product['id_product'], true, $product['id_product_attribute'] ? (int) $product['id_product_attribute'] : null, 2, null, false, true, $product['cart_quantity'], false, (int) $order->id_customer, (int) $order->id_cart, (int) $order->{Configuration::get('PS_TAX_ADDRESS_TYPE')}, $specific_price, true, true, null, true, $product['id_customization']);
-
-                $product_price = Product::getTaxCalculationMethod() == PS_TAX_EXC ? Tools::ps_round($price, Context::getContext()->getComputingPrecision()) : $price_wt;
-
-                $carrierName = null;
-                if ($orderShipmentService->orderHasShipment($order->id)) {
-                    $carrierName = $orderShipmentService->getCarrierForProduct($order->id, (int) $product['id_product'])->name;
-                }
-
-                $product_var_tpl = [
-                    'id_product' => $product['id_product'],
-                    'id_product_attribute' => $product['id_product_attribute'],
-                    'reference' => $product['reference'],
-                    'name' => $this->trans(
-                        '%name%%attributes%%carrier%',
-                        [
-                            '%name%' => $product['name'],
-                            '%attributes%' => !empty($product['attributes']) ? $this->trans(' - %attributes%', ['%attributes%' => $product['attributes']], 'Emails.Body') : '',
-                            '%carrier%' => $carrierName ? $this->trans(' - Carrier: %carrier_name%', ['%carrier_name%' => $carrierName], 'Emails.Body') : '',
-                        ], 'Emails.Body'),
-                    'price' => Tools::getContextLocale($this->context)->formatPrice($product_price * $product['quantity'], $this->context->currency->iso_code),
-                    'quantity' => $product['quantity'],
-                    'customization' => [],
-                ];
-
-                if (isset($product['price']) && $product['price']) {
-                    $product_var_tpl['unit_price'] = Tools::getContextLocale($this->context)->formatPrice($product_price, $this->context->currency->iso_code);
-                    $product_var_tpl['unit_price_full'] = Tools::getContextLocale($this->context)->formatPrice($product_price, $this->context->currency->iso_code)
-                        . ' ' . $product['unity'];
-                } else {
-                    $product_var_tpl['unit_price'] = $product_var_tpl['unit_price_full'] = '';
-                }
-
-                $customized_datas = Product::getAllCustomizedDatas((int) $order->id_cart, null, true, null, (int) $product['id_customization']);
-                if (isset($customized_datas[$product['id_product']][$product['id_product_attribute']])) {
-                    $product_var_tpl['customization'] = [];
-                    foreach ($customized_datas[$product['id_product']][$product['id_product_attribute']][$order->id_address_delivery] as $customization) {
-                        $customization_text = '';
-                        if (isset($customization['datas'][Product::CUSTOMIZE_TEXTFIELD])) {
-                            foreach ($customization['datas'][Product::CUSTOMIZE_TEXTFIELD] as $text) {
-                                $customization_text .= '<strong>' . $text['name'] . '</strong>: '
-                                    . $this->formatCustomizationValueForEmail($text)
-                                    . '<br />';
-                            }
-                        }
-
-                        if (isset($customization['datas'][Product::CUSTOMIZE_FILE])) {
-                            $customization_text .= $this->trans('%d image(s)', [count($customization['datas'][Product::CUSTOMIZE_FILE])], 'Admin.Payment.Notification') . '<br />';
-                        }
-
-                        $customization_quantity = (int) $customization['quantity'];
-
-                        $product_var_tpl['customization'][] = [
-                            'customization_text' => $customization_text,
-                            'customization_quantity' => $customization_quantity,
-                            'quantity' => Tools::getContextLocale($this->context)->formatPrice($customization_quantity * $product_price, $this->context->currency->iso_code),
-                        ];
-                    }
-                }
-
-                Hook::exec('actionPaymentModuleProductVarTplAfter', [
-                    'product_var_tpl' => &$product_var_tpl,
-                    'product' => $product,
-                    'order' => $order,
-                    'context' => $this->context,
-                ]);
-
-                $product_var_tpl_list[] = $product_var_tpl;
-                // Check if is not a virtual product for the displaying of shipping
-                if (!$product['is_virtual']) {
-                    $virtual_product &= false;
-                }
-            }
-
-            $product_list_txt = '';
-            $product_list_html = '';
-            if (count($product_var_tpl_list) > 0) {
-                $product_list_txt = $this->getEmailTemplateContent('order_conf_product_list.txt', Mail::TYPE_TEXT, $product_var_tpl_list);
-                $product_list_html = $this->getEmailTemplateContent('order_conf_product_list.tpl', Mail::TYPE_HTML, $product_var_tpl_list);
-            }
-
-            $total_reduction_value_ti = 0;
-            $total_reduction_value_tex = 0;
-
-            $cart_rules_list = $this->createOrderCartRules(
-                $order,
-                $this->context->cart,
-                $order_list,
-                $total_reduction_value_ti,
-                $total_reduction_value_tex,
-                $id_order_state
-            );
-
-            $cart_rules_list_txt = '';
-            $cart_rules_list_html = '';
-            if (count($cart_rules_list) > 0) {
-                $cart_rules_list_txt = $this->getEmailTemplateContent('order_conf_cart_rules.txt', Mail::TYPE_TEXT, $cart_rules_list);
-                $cart_rules_list_html = $this->getEmailTemplateContent('order_conf_cart_rules.tpl', Mail::TYPE_HTML, $cart_rules_list);
-            }
+            // Apply the cart rules to this order
+            $this->createOrderCartRules($order, $this->context->cart, $order_list, 0, 0, $id_order_state);
 
             // Specify order id for message
             $old_message = Message::getMessageByCartId((int) $this->context->cart->id);
@@ -651,140 +648,12 @@ abstract class PaymentModuleCore extends Module
 
             // Send an e-mail to customer (one order = one email)
             if ($id_order_state != Configuration::get('PS_OS_ERROR') && $id_order_state != Configuration::get('PS_OS_CANCELED') && $this->context->customer->id) {
-                $invoice = new Address((int) $order->id_address_invoice);
-                $delivery = new Address((int) $order->id_address_delivery);
-                $delivery_state = $delivery->id_state ? new State((int) $delivery->id_state) : false;
-                $invoice_state = $invoice->id_state ? new State((int) $invoice->id_state) : false;
-                $carrier = $order->id_carrier ? new Carrier($order->id_carrier) : false;
-                $orderLanguage = new Language((int) $order->id_lang);
-
-                // Join PDF invoice
-                if ((int) Configuration::get('PS_INVOICE') && $order_status->pdf_invoice && $order->invoice_number) {
-                    $currentLanguage = $this->context->language;
-                    $this->context->language = $orderLanguage;
-                    $this->context->getTranslator()->setLocale($orderLanguage->locale);
-                    $order_invoice_list = $order->getInvoicesCollection();
-                    Hook::exec('actionPDFInvoiceRender', ['order_invoice_list' => $order_invoice_list]);
-                    $pdf = new PDF($order_invoice_list, PDF::TEMPLATE_INVOICE, $this->context->smarty);
-                    $file_attachement['content'] = $pdf->render(false);
-                    $file_attachement['name'] = $pdf->getFilename();
-                    $file_attachement['mime'] = 'application/pdf';
-                    $this->context->language = $currentLanguage;
-                    $this->context->getTranslator()->setLocale($currentLanguage->locale);
-                } else {
-                    $file_attachement = null;
-                }
-
                 if (self::DEBUG_MODE) {
                     PrestaShopLogger::addLog('PaymentModule::validateOrder - Mail is about to be sent', 1, null, 'Cart', (int) $id_cart, true);
                 }
 
-                if (Validate::isEmail($this->context->customer->email)) {
-                    if ($orderShipmentService->orderHasShipment($order->id)) {
-                        $carriers = $orderShipmentService->getAllCarriersForOrder($order->id);
-                        $carrierNames = array_map(fn ($carrier) => $carrier->name, $carriers);
-                        $carrierNames = implode(', ', $carrierNames);
-                    } else {
-                        $carrier = new Carrier($order->id_carrier);
-                        $carrierNames = $carrier->name;
-                    }
-
-                    $data = [
-                        '{firstname}' => $this->context->customer->firstname,
-                        '{lastname}' => $this->context->customer->lastname,
-                        '{email}' => $this->context->customer->email,
-                        '{delivery_block_txt}' => $this->_getFormatedAddress($delivery, AddressFormat::FORMAT_NEW_LINE),
-                        '{invoice_block_txt}' => $this->_getFormatedAddress($invoice, AddressFormat::FORMAT_NEW_LINE),
-                        '{delivery_block_html}' => $this->_getFormatedAddress($delivery, '<br />', [
-                            'firstname' => '<span style="font-weight:bold;">%s</span>',
-                            'lastname' => '<span style="font-weight:bold;">%s</span>',
-                        ]),
-                        '{invoice_block_html}' => $this->_getFormatedAddress($invoice, '<br />', [
-                            'firstname' => '<span style="font-weight:bold;">%s</span>',
-                            'lastname' => '<span style="font-weight:bold;">%s</span>',
-                        ]),
-                        '{delivery_company}' => $delivery->company,
-                        '{delivery_firstname}' => $delivery->firstname,
-                        '{delivery_lastname}' => $delivery->lastname,
-                        '{delivery_address1}' => $delivery->address1,
-                        '{delivery_address2}' => $delivery->address2,
-                        '{delivery_city}' => $delivery->city,
-                        '{delivery_postal_code}' => $delivery->postcode,
-                        '{delivery_country}' => $delivery->country,
-                        '{delivery_state}' => $delivery->id_state ? $delivery_state->name : '',
-                        '{delivery_phone}' => ($delivery->phone) ? $delivery->phone : $delivery->phone_mobile,
-                        '{delivery_other}' => $delivery->other,
-                        '{invoice_company}' => $invoice->company,
-                        '{invoice_vat_number}' => $invoice->vat_number,
-                        '{invoice_firstname}' => $invoice->firstname,
-                        '{invoice_lastname}' => $invoice->lastname,
-                        '{invoice_address2}' => $invoice->address2,
-                        '{invoice_address1}' => $invoice->address1,
-                        '{invoice_city}' => $invoice->city,
-                        '{invoice_postal_code}' => $invoice->postcode,
-                        '{invoice_country}' => $invoice->country,
-                        '{invoice_state}' => $invoice->id_state ? $invoice_state->name : '',
-                        '{invoice_phone}' => ($invoice->phone) ? $invoice->phone : $invoice->phone_mobile,
-                        '{invoice_other}' => $invoice->other,
-                        '{order_name}' => $order->getUniqReference(),
-                        '{id_order}' => $order->id,
-                        '{date}' => Tools::displayDate(date('Y-m-d H:i:s'), true),
-                        '{carrier}' => ($virtual_product || !isset($carrierNames)) ? $this->trans('No carrier', [], 'Admin.Payment.Notification') : $carrierNames,
-                        '{payment}' => $order->payment,
-                        '{products}' => $product_list_html,
-                        '{products_txt}' => $product_list_txt,
-                        '{discounts}' => $cart_rules_list_html,
-                        '{discounts_txt}' => $cart_rules_list_txt,
-                        '{total_paid}' => Tools::getContextLocale($this->context)->formatPrice($order->total_paid, $this->context->currency->iso_code),
-                        '{total_paid_tax_excl}' => Tools::getContextLocale($this->context)->formatPrice($order->total_paid_tax_excl, $this->context->currency->iso_code),
-                        '{total_shipping_tax_excl}' => Tools::getContextLocale($this->context)->formatPrice($order->total_shipping_tax_excl, $this->context->currency->iso_code),
-                        '{total_shipping_tax_incl}' => Tools::getContextLocale($this->context)->formatPrice($order->total_shipping_tax_incl, $this->context->currency->iso_code),
-                        '{total_tax_paid}' => Tools::getContextLocale($this->context)->formatPrice($order->total_paid_tax_incl - $order->total_paid_tax_excl, $this->context->currency->iso_code),
-                        '{recycled_packaging_label}' => $order->recyclable ? $this->trans('Yes', [], 'Shop.Theme.Global') : $this->trans('No', [], 'Shop.Theme.Global'),
-                        '{message}' => $order->getFirstMessage(),
-                    ];
-
-                    if (Product::getTaxCalculationMethod() == PS_TAX_EXC) {
-                        $data = array_merge($data, [
-                            '{total_products}' => Tools::getContextLocale($this->context)->formatPrice($order->total_products, $this->context->currency->iso_code),
-                            '{total_discounts}' => Tools::getContextLocale($this->context)->formatPrice($order->total_discounts_tax_excl, $this->context->currency->iso_code),
-                            '{total_shipping}' => Tools::getContextLocale($this->context)->formatPrice($order->total_shipping_tax_excl, $this->context->currency->iso_code),
-                            '{total_wrapping}' => Tools::getContextLocale($this->context)->formatPrice($order->total_wrapping_tax_excl, $this->context->currency->iso_code),
-                        ]);
-                    } else {
-                        $data = array_merge($data, [
-                            '{total_products}' => Tools::getContextLocale($this->context)->formatPrice($order->total_products_wt, $this->context->currency->iso_code),
-                            '{total_discounts}' => Tools::getContextLocale($this->context)->formatPrice($order->total_discounts, $this->context->currency->iso_code),
-                            '{total_shipping}' => Tools::getContextLocale($this->context)->formatPrice($order->total_shipping, $this->context->currency->iso_code),
-                            '{total_wrapping}' => Tools::getContextLocale($this->context)->formatPrice($order->total_wrapping, $this->context->currency->iso_code),
-                        ]);
-                    }
-
-                    if (is_array($extra_vars)) {
-                        $data = array_merge($data, $extra_vars);
-                    }
-
-                    Mail::Send(
-                        (int) $order->id_lang,
-                        'order_conf',
-                        $this->context->getTranslator()->trans(
-                            'Order confirmation',
-                            [],
-                            'Emails.Subject',
-                            $orderLanguage->locale
-                        ),
-                        $data,
-                        $this->context->customer->email,
-                        $this->context->customer->firstname . ' ' . $this->context->customer->lastname,
-                        null,
-                        null,
-                        $file_attachement,
-                        null,
-                        _PS_MAIL_DIR_,
-                        false,
-                        (int) $order->id_shop
-                    );
-                }
+                // Send the confirmation with any extra template variables supplied by the payment module
+                $this->get(OrderConfirmationSender::class)->send($order, (bool) $order_status->pdf_invoice, is_array($extra_vars) ? $extra_vars : []);
             }
 
             $order->updateOrderDetailTax();
@@ -895,42 +764,6 @@ abstract class PaymentModuleCore extends Module
     }
 
     /**
-     * @param array<string, mixed> $customizationText
-     */
-    private function formatCustomizationValueForEmail(array $customizationText): string
-    {
-        static $moduleNames = [];
-        static $moduleManager = null;
-
-        if (!empty($customizationText['id_module'])) {
-            $moduleId = (int) $customizationText['id_module'];
-
-            if (!array_key_exists($moduleId, $moduleNames)) {
-                $module = Module::getInstanceById($moduleId);
-
-                if (false === $module) {
-                    $moduleNames[$moduleId] = null;
-                } else {
-                    $moduleNames[$moduleId] = $module->name;
-                }
-            }
-
-            if (!empty($moduleNames[$moduleId])) {
-                if (null === $moduleManager) {
-                    $moduleManager = ModuleManagerBuilder::getInstance()->build();
-                }
-
-                if ($moduleManager->isEnabled($moduleNames[$moduleId])) {
-                    // Allow module-provided HTML in emails only after sanitizing to prevent XSS.
-                    return Tools::purifyHTML((string) $customizationText['value']);
-                }
-            }
-        }
-
-        return htmlspecialchars((string) $customizationText['value'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-    }
-
-    /**
      * Allows specified payment modules to be used by a specific currency.
      *
      * @param int $id_currency
@@ -1010,6 +843,17 @@ abstract class PaymentModuleCore extends Module
         return $this->partialRenderer;
     }
 
+    private function getOrderCreationLock(): OrderCreationLock
+    {
+        if ($this->orderCreationLock === null) {
+            /** @var OrderCreationLock $orderCreationLock */
+            $orderCreationLock = $this->get(OrderCreationLock::class);
+            $this->orderCreationLock = $orderCreationLock;
+        }
+
+        return $this->orderCreationLock;
+    }
+
     /**
      * Fetch the content of $template_name inside the folder
      * current_theme/mails/current_iso_lang/ if found, otherwise in
@@ -1020,22 +864,12 @@ abstract class PaymentModuleCore extends Module
      * @param array $var sent to smarty as 'list'
      *
      * @return string
+     *
+     * @deprecated since 9.3.0 and will be removed in the next major version. Use MailPartialTemplateRenderer::renderForMailType() instead.
      */
     protected function getEmailTemplateContent($template_name, $mail_type, $var)
     {
-        $configuration = Configuration::get('PS_MAIL_TYPE');
-
-        // Do not render TXT if not needed
-        if ($mail_type === Mail::TYPE_TEXT && !in_array($configuration, [Mail::TYPE_TEXT, Mail::TYPE_BOTH])) {
-            return '';
-        }
-
-        // Do not render HTML if not needed
-        if ($mail_type === Mail::TYPE_HTML && !in_array($configuration, [Mail::TYPE_HTML, Mail::TYPE_BOTH, Mail::TYPE_BOTH_AUTOMATIC_TEXT])) {
-            return '';
-        }
-
-        return $this->getPartialRenderer()->render($template_name, $this->context->language, $var);
+        return $this->getPartialRenderer()->renderForMailType($template_name, $mail_type, $this->context->language, $var);
     }
 
     protected function createOrderFromCart(
@@ -1361,13 +1195,11 @@ abstract class PaymentModuleCore extends Module
             if ($id_order_state != Configuration::get('PS_OS_ERROR') && $id_order_state != Configuration::get('PS_OS_CANCELED') && !in_array($cartRule->id, $cart_rule_used)) {
                 $cart_rule_used[] = $cartRule->id;
 
-                // Create a new instance of Cart Rule without id_lang, in order to update its quantity
-                $cart_rule_to_update = new CartRule((int) $cartRule->id);
-                // if the cart rule isn't in nolimit mode, we decrease the quantity available
-                if ($cart_rule_to_update->quantity !== null) {
-                    $cart_rule_to_update->quantity = max(0, $cart_rule_to_update->quantity - 1);
+                // validateOrder() takes the quantity when it checks the cart rule, it is taken here
+                // only for an order validated without it
+                if (!isset($this->reservedCartRules[(int) $cartRule->id]) && $cartRule->quantity !== null) {
+                    $this->getCartRuleQuantityReserver()->reserve((int) $cartRule->id);
                 }
-                $cart_rule_to_update->update();
             }
 
             $cart_rules_list[] = [
@@ -1380,6 +1212,35 @@ abstract class PaymentModuleCore extends Module
         }
 
         return $cart_rules_list;
+    }
+
+    /**
+     * Gives back the quantity taken for the cart rules that no order of the current validateOrder() call kept
+     * (order in error or canceled, cart rule not applicable to the orders, validation stopped to withdraw a cart rule,
+     * or validation interrupted by an exception). The cart rules kept are read from the saved order cart rules,
+     * so that it does not depend on the code that saved them.
+     */
+    private function releaseUnusedCartRuleQuantities(): void
+    {
+        if (!empty($this->reservedCartRules)) {
+            $cartRuleQuantityReserver = $this->getCartRuleQuantityReserver();
+            $keptCartRuleIds = $cartRuleQuantityReserver->getCartRuleIdsKeptByOrders($this->orderIdsUsingCartRuleQuantities);
+            foreach (array_keys($this->reservedCartRules) as $cartRuleId) {
+                if (!in_array($cartRuleId, $keptCartRuleIds, true)) {
+                    $cartRuleQuantityReserver->release($cartRuleId);
+                }
+            }
+        }
+        $this->reservedCartRules = [];
+        $this->orderIdsUsingCartRuleQuantities = [];
+    }
+
+    private function getCartRuleQuantityReserver(): CartRuleQuantityReserver
+    {
+        /** @var CartRuleQuantityReserver $cartRuleQuantityReserver */
+        $cartRuleQuantityReserver = $this->get(CartRuleQuantityReserver::class);
+
+        return $cartRuleQuantityReserver;
     }
 
     private function addShipmentToOrder(Order $order, array $productsByCarrier)

@@ -20,13 +20,23 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: '16.x'
+          node-version: '26'
+
+      - name: Install `new-theme` dependencies
+        uses: ./.github/actions/npm-install
+        with:
+          DIRECTORY: ./admin-dev/themes/new-theme
+
+      - name: Install `default` dependencies
+        uses: ./.github/actions/npm-install
+        with:
+          DIRECTORY: ./admin-dev/themes/default
 
       - name: BackOffice Theme `new-theme`
-        run: cd ./admin-dev/themes/new-theme && npm ci && npm run scss-lint
+        run: cd ./admin-dev/themes/new-theme && npm run scss-lint
 
       - name: BackOffice Theme `default`
-        run: cd ./admin-dev/themes/default && npm ci && npm run scss-lint
+        run: cd ./admin-dev/themes/default && npm run scss-lint
 
   eslint:
     if: github.event_name != 'push' || !github.event.repository.private
@@ -38,19 +48,29 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
-          node-version: '16.x'
+          node-version: '26'
 
-      - name: Validate npm config
-        run: >-
-            (cd admin-dev/themes/default && npm ci)
-            && (cd admin-dev/themes/new-theme && npm ci)
-            && (cd themes && npm ci)
+      # npm ci checks the npm config of each package, it runs whenever its package.json or package-lock.json changes
+      - name: Install `default` dependencies
+        uses: ./.github/actions/npm-install
+        with:
+          DIRECTORY: ./admin-dev/themes/default
+
+      - name: Install `new-theme` dependencies
+        uses: ./.github/actions/npm-install
+        with:
+          DIRECTORY: ./admin-dev/themes/new-theme
+
+      - name: Install `themes` dependencies
+        uses: ./.github/actions/npm-install
+        with:
+          DIRECTORY: ./themes
 
       - name: BackOffice Theme `default`
-        run: cd ./admin-dev/themes/default && npm ci && npm run lint
+        run: cd ./admin-dev/themes/default && npm run lint
 
       - name: BackOffice Theme `new-theme`
-        run: cd ./admin-dev/themes/new-theme && npm ci && npm run lint
+        run: cd ./admin-dev/themes/new-theme && npm run lint
 
   yamllint_sf:
     if: github.event_name != 'push' || !github.event.repository.private
@@ -178,7 +198,7 @@ jobs:
       - name: Run Admin Security Attribute Linter (inside the docker so installed modules are also scanned)
         run: |
           echo Searching for routes without security
-          docker exec ${{ env.DOCKER_PREFIX }}-prestashop-git-1 php bin/console prestashop:linter:security-attribute find-missing
+          docker exec ${{ env.DOCKER_PREFIX }}-prestashop-git-1 php bin/console prestashop:linter:security-attribute find-missing --env=dev
 
   header-stamp:
     if: github.event_name != 'push' || !github.event.repository.private

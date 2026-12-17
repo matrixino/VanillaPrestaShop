@@ -249,6 +249,20 @@ class CartRuleFeatureContext extends AbstractPrestaShopFeatureContext
     }
 
     /**
+     * @Then cart rule :cartRuleReference should have a quantity of :quantity
+     */
+    public function assertCartRuleQuantity(string $cartRuleReference, int $quantity): void
+    {
+        // Read from the database directly, the CartRule object may come from the object cache
+        $storedQuantity = CommonFeatureContext::getContainer()->get('doctrine.dbal.default_connection')->fetchOne(
+            'SELECT `quantity` FROM `' . _DB_PREFIX_ . 'cart_rule` WHERE `id_cart_rule` = :cartRuleId',
+            ['cartRuleId' => $this->referenceToId($cartRuleReference)]
+        );
+
+        Assert::assertSame($quantity, (int) $storedQuantity, 'Unexpected cart rule quantity');
+    }
+
+    /**
      * @When I restrict following carriers :carrierReferences for cart rule :cartRuleReference
      *
      * @param string $cartRuleReference
@@ -633,6 +647,9 @@ class CartRuleFeatureContext extends AbstractPrestaShopFeatureContext
             'You cannot use this voucher in an empty cart' => 114,
             'You cannot use this voucher anymore (usage limit reached)' => 115,
             'You cannot use this voucher' => 116,
+            'The gift product is not available for order' => 117,
+            'The gift product is out of stock' => 118,
+            'The gift product does not meet the minimum quantity' => 119,
         ];
 
         foreach ($map as $errorPart => $code) {
